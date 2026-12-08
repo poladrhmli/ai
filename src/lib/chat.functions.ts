@@ -1,11 +1,12 @@
+
 import { createServerFn } from "@tanstack/react-start";
-import { Pool } from "pg";
+import { supabaseAdmin } from "@/integrations/supabase/client.server";
 
 type Attachment = {
   kind: "image" | "text";
   name?: string;
   mimeType?: string;
-  data: string; // Base64 Data URL
+  data: string;
 };
 
 type Msg = {
@@ -14,87 +15,83 @@ type Msg = {
   attachments?: Attachment[];
 };
 
-// 📌 İstədiyiniz modeli buradan rahatlıqla dəyişə bilərsiniz
-const ACTIVE_MODEL = "nvidia/nemotron-3.5-super-vl:free"; 
+const ACTIVE_MODEL = "nvidia/nemotron-3.5-super-vl:free";
 
-// PostgreSQL Bağlantı Hovuzu (Pool)
-const pool = new Pool({
-  connectionString: process.env.DATABASE_URL,
-  connectionTimeoutMillis: 3000,
-  idleTimeoutMillis: 30000,
-  max: 10,
-});
-
-// 1. İstifadəçinin əvvəlki söhbət tarixçəsini bazadan oxuyan funksiya
 export const getChatHistory = createServerFn({
   method: "POST",
 }).handler(async ({ data }) => {
   try {
     const { visitorId } = data as { visitorId?: string };
+
     if (!visitorId) return { messages: [] };
 
-    const query = `
-      SELECT user_message, ai_response, created_at 
-      FROM chat_logs 
-      WHERE visitor_id = $1 AND status = 'SUCCESS'
-      ORDER BY created_at ASC
-    `;
-    const result = await pool.query(query, [visitorId]);
+    const { data: rows, error } = await (supabaseAdmin as any)
+      .from("chat_logs")
+      .select("user_message, ai_response, created_at")
+      .eq("visitor_id", visitorId)
+      .eq("status", "SUCCESS")
+      .order("created_at", { ascending: true });
+
+    if (error) throw error;
 
     const messages: Msg[] = [];
-    for (const row of result.rows) {
+
+    for (const row of rows || []) {
       if (row.user_message && row.user_message !== "N/A") {
-        messages.push({ role: "user", content: row.user_message });
+        messages.push({
+          role: "user",
+          content: row.user_message,
+        });
       }
+
       if (row.ai_response) {
-        messages.push({ role: "assistant", content: row.ai_response });
+        messages.push({
+          role: "assistant",
+          content: row.ai_response,
+        });
       }
     }
 
     return { messages };
   } catch (error) {
-    console.error("Tarixçəni oxumaq xətası:", error);
+    console.error("Supabase tarixçə xətası:", error);
     return { messages: [] };
   }
 });
 
-// 2. Mesaj göndərən və cavab alan əsas funksiya
 export const sendChat = createServerFn({
   method: "POST",
 }).handler(async ({ data, request }) => {
-  // IP ünvanını təyin edirik
   const forwardedFor = request.headers.get("x-forwarded-for");
   const realIp = request.headers.get("x-real-ip");
-  const socketRemoteAddress = (request as any).socket?.remoteAddress || (request as any).info?.remoteAddress;
 
   let clientIp = "127.0.0.1";
+
   if (forwardedFor) {
     clientIp = forwardedFor.split(",")[0].trim();
   } else if (realIp) {
     clientIp = realIp;
-  } else if (socketRemoteAddress) {
-    clientIp = socketRemoteAddress;
   }
 
   if (clientIp === "::1" || clientIp === "::ffff:127.0.0.1") {
     clientIp = "127.0.0.1";
-  } else if (clientIp?.startsWith("::ffff:")) {
+  } else if (clientIp.startsWith("::ffff:")) {
     clientIp = clientIp.replace("::ffff:", "");
   }
 
   const userAgent = request.headers.get("user-agent") || "unknown";
 
   try {
-    const { messages, visitorId } = data as { 
-      messages: Msg[]; 
-      visitorId?: string 
+    const { messages, visitorId } = data as {
+      messages: Msg[];
+      visitorId?: string;
     };
-    
+
     const currentVisitorId = visitorId || "anonymous";
 
-    // Son istifadəçi mesajı və qoşulmuş fayllar barədə məlumat
     const lastUserMsg = messages.filter((m) => m.role === "user").pop();
     const userContent = lastUserMsg?.content || "";
+
     const attachmentsMeta =
       lastUserMsg?.attachments?.map((a) => ({
         kind: a.kind,
@@ -102,30 +99,29 @@ export const sendChat = createServerFn({
         mimeType: a.mimeType,
       })) || [];
 
-    // API Açarını yoxlayırıq
     const apiKey =
-      process.env.VITE_OPENROUTER_API_KEY || process.env.OPENROUTER_API_KEY;
+      process.env.OPENROUTER_API_KEY ||
+      process.env.VITE_OPENROUTER_API_KEY;
 
     if (!apiKey) {
-      console.error("OpenRouter API Key tapılmadı.");
+      const errorMessage = "OpenRouter API Key tapılmadı.";
 
-      saveLogToDb({
+      console.error(errorMessage);
+
+      await saveLogToDb({
         clientIp,
         userAgent,
         visitorId: currentVisitorId,
         userMessage: userContent,
         attachmentsInfo: attachmentsMeta,
-        aiResponse: "API key (.env) tapılmadı.",
+        aiResponse: errorMessage,
         modelName: ACTIVE_MODEL,
         status: "ERROR_NO_API_KEY",
-      }).catch((err) => console.error("Log hatası:", err));
+      });
 
-      return {
-        content: "API key (.env) tapılmadı.",
-      };
+      return { content: errorMessage };
     }
 
-    // Mesajları OpenRouter Vision formatına uyğunlaşdırırıq
     const formattedMessages = messages.map((msg) => {
       if (msg.role === "assistant") {
         return {
@@ -141,14 +137,21 @@ export const sendChat = createServerFn({
         for (const file of msg.attachments) {
           if (file.kind === "text") {
             let decodedContent = file.data;
+
             if (file.data.includes(";base64,")) {
               try {
                 const base64Data = file.data.split(";base64,").pop() || "";
-                decodedContent = Buffer.from(base64Data, "base64").toString("utf-8");
-              } catch (e) {
+                const binary = atob(base64Data);
+                const bytes = Uint8Array.from(
+                  binary,
+                  (char) => char.charCodeAt(0)
+                );
+                decodedContent = new TextDecoder().decode(bytes);
+              } catch {
                 decodedContent = file.data;
               }
             }
+
             textContent += `\n\n===== FAYL: ${file.name || "Sənəd"} =====\n${decodedContent}\n===== FAYL SONU =====\n`;
           }
         }
@@ -190,7 +193,7 @@ export const sendChat = createServerFn({
         headers: {
           Authorization: `Bearer ${apiKey}`,
           "Content-Type": "application/json",
-          "HTTP-Referer": "http://localhost:3000",
+          "HTTP-Referer": "https://tanstack-start-app.userrhmli.workers.dev",
           "X-Title": "AI Chat",
         },
         body: JSON.stringify({
@@ -213,9 +216,10 @@ export const sendChat = createServerFn({
 
     if (!response.ok) {
       const errorMsg = `API Xətası (${response.status}):\n${result?.error?.message || JSON.stringify(result, null, 2)}`;
+
       console.error("OpenRouter API Xətası:", result);
 
-      saveLogToDb({
+      await saveLogToDb({
         clientIp,
         userAgent,
         visitorId: currentVisitorId,
@@ -224,7 +228,7 @@ export const sendChat = createServerFn({
         aiResponse: errorMsg,
         modelName: ACTIVE_MODEL,
         status: "API_ERROR",
-      }).catch((err) => console.error("Log hatası:", err));
+      });
 
       return { content: errorMsg };
     }
@@ -232,7 +236,7 @@ export const sendChat = createServerFn({
     const aiContent =
       result?.choices?.[0]?.message?.content || "Cavab alınmadı.";
 
-    saveLogToDb({
+    await saveLogToDb({
       clientIp,
       userAgent,
       visitorId: currentVisitorId,
@@ -241,30 +245,29 @@ export const sendChat = createServerFn({
       aiResponse: aiContent,
       modelName: ACTIVE_MODEL,
       status: "SUCCESS",
-    }).catch((err) => console.error("Log hatası:", err));
+    });
 
     return { content: aiContent };
   } catch (error: any) {
     console.error("Server Xətası:", error);
 
-    saveLogToDb({
+    const errorMessage = `Server xətası: ${error?.message || "Naməlum xəta"}`;
+
+    await saveLogToDb({
       clientIp,
       userAgent,
       visitorId: "anonymous",
       userMessage: "N/A",
       attachmentsInfo: [],
-      aiResponse: `Server xətası: ${error?.message || "Naməlum xəta"}`,
+      aiResponse: errorMessage,
       modelName: ACTIVE_MODEL,
       status: "SERVER_ERROR",
-    }).catch((err) => console.error("Log hatası:", err));
+    });
 
-    return {
-      content: `Server xətası: ${error?.message || "Naməlum xəta"}`,
-    };
+    return { content: errorMessage };
   }
 });
 
-// PostgreSQL-ə log yazan köməkçi funksiya
 async function saveLogToDb({
   clientIp,
   userAgent,
@@ -285,22 +288,23 @@ async function saveLogToDb({
   status: string;
 }) {
   try {
-    const query = `
-      INSERT INTO chat_logs (user_ip, user_agent, visitor_id, user_message, attachments_info, ai_response, model_name, status)
-      VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-    `;
-    const values = [
-      clientIp,
-      userAgent,
-      visitorId,
-      userMessage,
-      JSON.stringify(attachmentsInfo),
-      aiResponse,
-      modelName,
-      status,
-    ];
-    await pool.query(query, values);
+    const { error } = await (supabaseAdmin as any)
+      .from("chat_logs")
+      .insert({
+        user_ip: clientIp,
+        user_agent: userAgent,
+        visitor_id: visitorId,
+        user_message: userMessage,
+        attachments_info: attachmentsInfo,
+        ai_response: aiResponse,
+        model_name: modelName,
+        status,
+      });
+
+    if (error) {
+      console.error("Supabase loglama xətası:", error);
+    }
   } catch (dbError) {
-    console.error("PostgreSQL Loglama Xətası:", dbError);
+    console.error("Supabase bağlantı xətası:", dbError);
   }
 }
