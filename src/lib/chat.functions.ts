@@ -15,7 +15,7 @@ type Msg = {
   attachments?: Attachment[];
 };
 
-const ACTIVE_MODEL = "nvidia/nemotron-3.5-super-vl:free";
+const ACTIVE_MODEL = "nvidia/nemotron-3-ultra-550b-a55b:free";
 
 export const getChatHistory = createServerFn({
   method: "POST",
